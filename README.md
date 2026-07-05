@@ -25,6 +25,14 @@ systems refuse to need updating on demand.
 
 ## Install
 
+The correct way, given the name:
+
+```sh
+brew install nomanfoundhere/tap/bewupdate
+```
+
+Or the direct way:
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/nomanfoundhere/bewupdate/main/bewupdate \
   -o /opt/homebrew/bin/bewupdate && chmod +x /opt/homebrew/bin/bewupdate

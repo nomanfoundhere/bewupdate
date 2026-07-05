@@ -1,0 +1,78 @@
+.TH BEWUPDATE 1 "July 2026" "bewupdate 2.1.0" "User Commands"
+.SH NAME
+bewupdate \- a system update that isn't
+.SH SYNOPSIS
+.B bewupdate
+[\fIoptions\fR]
+.SH DESCRIPTION
+.B bewupdate
+performs a complete system update. Package lists are read, dependencies
+are resolved, archives are fetched with per-package transfer rates,
+checksums are verified, kernel modules are rebuilt, certificates are
+rotated, services are restarted, and the system is left exactly as it
+was found, because none of it happened.
+.PP
+Two or three times per run, the update pauses to ask permission before
+installing a component. Answering
+.B y
+installs it (it does not). Answering
+.B n
+defers it to the next cycle (there is no next cycle).
+.PP
+The update requires no privileges, no network, and no disk space, these
+being the three great innovations of the project.
+.SH OPTIONS
+.TP
+.B \-\-forever
+Update endlessly. Prompts answer themselves, leaning yes.
+.TP
+.BR \-y ", " \-\-yes
+One unattended run; prompts answer themselves.
+.TP
+.BI \-\-time " N"
+Stretch or shrink the run to about \fIN\fR minutes.
+.TP
+.BI \-\-speed " X"
+Speed multiplier. \fB\-\-speed 2\fR is twice as fast, which real
+updaters have never offered.
+.TP
+.BI \-\-theme " NAME"
+Impersonate a particular package manager:
+.BR brew " (default), " apt ", " pacman ", " macos ", " npm ", "
+.BR docker ", " cargo ", " pip ", or " dnf .
+Each renders in its manager's native dialect, down to the shape of the
+progress bars.
+.TP
+.BR \-h ", " \-\-help
+Show usage.
+.TP
+.BR \-V ", " \-\-version
+Show version.
+.SH ENVIRONMENT
+.TP
+.B NO_COLOR
+Disables color output, per the convention.
+.TP
+.B BEWUPDATE_FAST
+Skips every sleep. Used for testing; watching an update complete
+instantly defeats the purpose of the software.
+.SH EXIT STATUS
+.TP
+.B 0
+The update succeeded. The update always succeeds.
+.TP
+.B 2
+Invalid option.
+.TP
+.B 130
+Interrupted. Your system remains exactly as it was, which was always
+true.
+.SH FILES
+None are read. None are written. This section is included for the
+comfort of readers who expect it.
+.SH BUGS
+None known. There is no code path that does anything.
+.SH SEE ALSO
+.BR sleep (1),
+.BR true (1),
+.BR yes (1)

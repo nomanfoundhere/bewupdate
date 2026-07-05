@@ -1,0 +1,1388 @@
+#!/usr/bin/env bash
+# bewupdate — a system update that isn't.
+#
+# Puts on a convincing multi-phase update show (package fetches, progress
+# bars, kernel module compiles, maintenance spinners) and occasionally asks
+# permission before "installing" something. Writes nothing, changes nothing.
+#
+# Each run assembles its own setlist: extra phases are grouped by stage
+# (early / mid / late so downloads come first and service restarts last),
+# and a random subset plays in shuffled order within each stage. Packages
+# download with individual speed personalities, mirrors fail and recover,
+# and one bar per dozen slips backward, because that is what updating is.
+#
+# Compatibility floor is bash 3.2 (macOS default shell heritage): no
+# associative arrays, no ${var,,}, no mapfile, no namerefs anywhere below.
+
+VERSION="2.1.0"
+
+usage() {
+  echo "usage: bewupdate [options]"
+  echo ""
+  echo "Runs a full system update. Nothing is downloaded, installed,"
+  echo "or modified. The update consists entirely of looking nice."
+  echo ""
+  echo "  --forever        update endlessly (prompts answer themselves)"
+  echo "  -y, --yes        answer all prompts automatically"
+  echo "  --time N         stretch or shrink the run to about N minutes"
+  echo "  --speed X        speed multiplier (2 = twice as fast)"
+  echo "  --theme NAME     brew (default), apt, pacman, macos, npm,"
+  echo "                   docker, cargo, pip, or dnf"
+  echo "  -h, --help       show this help"
+  echo "  -V, --version    show version"
+}
+
+FOREVER=""
+AUTO=""
+THEME="brew"
+SLEEP_SCALE="1"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    -V|--version) echo "bewupdate $VERSION"; exit 0 ;;
+    --forever) FOREVER=1; AUTO=1 ;;
+    -y|--yes) AUTO=1 ;;
+    --time)
+      shift
+      case "$1" in ''|*[!0-9]*)
+        echo "bewupdate: --time needs a number of minutes" >&2; exit 2 ;;
+      esac
+      # Baseline hands-off run is ~2.6 minutes; scale all sleeps to match.
+      # Values go in via -v: interpolating into the program text trips a
+      # bash 3.2 parser bug with nested quotes inside $() (mangled awk
+      # program, empty result), and is an injection hazard besides.
+      SLEEP_SCALE=$(awk -v m="$1" 'BEGIN{if (m <= 0) exit 1
+        printf "%.3f", m / 2.6}') || {
+        echo "bewupdate: --time needs a positive number" >&2; exit 2; }
+      ;;
+    --speed)
+      shift
+      case "$1" in ''|*[!0-9.]*)
+        echo "bewupdate: --speed needs a number" >&2; exit 2 ;;
+      esac
+      SLEEP_SCALE=$(awk -v x="$1" 'BEGIN{if (x <= 0) exit 1
+        printf "%.3f", 1 / x}') || {
+        echo "bewupdate: --speed needs a positive number" >&2; exit 2; }
+      ;;
+    --theme)
+      shift
+      case "$1" in
+        brew|apt|pacman|macos|npm|docker|cargo|pip|dnf) THEME=$1 ;;
+        *) echo "bewupdate: unknown theme '$1'" >&2
+           echo "themes: brew, apt, pacman, macos, npm, docker," \
+                "cargo, pip, dnf" >&2
+           exit 2 ;;
+      esac
+      ;;
+    *) echo "bewupdate: unknown option '$1'" >&2; usage >&2; exit 2 ;;
+  esac
+  shift
+done
+
+# The word a finished bar earns, in the active theme's dialect.
+case "$THEME" in
+  docker) DONE_WORD="Pull complete" ;;
+  brew|cargo|pip|dnf) DONE_WORD="done" ;;
+  *) DONE_WORD="verified" ;;
+esac
+
+# ---------- terminal setup ----------
+
+# Colors only on a terminal, and never when NO_COLOR is set (no-color.org).
+if [ -t 1 ] && [ -z "$NO_COLOR" ]; then
+  BOLD=$(printf '\033[1m'); DIM=$(printf '\033[2m')
+  RED=$(printf '\033[31m'); GRN=$(printf '\033[32m')
+  YLW=$(printf '\033[33m'); CYN=$(printf '\033[36m')
+  RST=$(printf '\033[0m')
+else
+  BOLD=""; DIM=""; RED=""; GRN=""; YLW=""; CYN=""; RST=""
+fi
+
+# Homebrew's section arrow, pre-tinted. Empty-safe when colors are off.
+ARROW="${CYN}${BOLD}==>${RST}"
+
+# Erase-to-end-of-line, tty only: redrawn bars vary in width between
+# frames, and piped output must stay free of cursor escapes.
+if [ -t 1 ]; then ERASE=$(printf '\033[K'); else ERASE=""; fi
+
+# Both return 0 unconditionally: show_cursor is the script's last command,
+# and its status must not become the exit code when stdout is not a tty.
+hide_cursor() { [ -t 1 ] && printf '\033[?25l'; return 0; }
+show_cursor() { [ -t 1 ] && printf '\033[?25h'; return 0; }
+
+cleanup() {
+  show_cursor
+  echo ""
+  echo "Update interrupted. Your system remains exactly as it was."
+  exit 130
+}
+trap cleanup INT TERM
+
+# BEWUPDATE_FAST=1 skips all sleeps: used for testing the full flow in
+# seconds instead of minutes. The show itself never sets it.
+nap() {
+  [ -n "$BEWUPDATE_FAST" ] && return 0
+  if [ "$SLEEP_SCALE" = "1" ]; then
+    sleep "$1"
+  else
+    # -v, not interpolation: see the --time comment above.
+    sleep "$(awk -v t="$1" -v s="$SLEEP_SCALE" \
+      'BEGIN{printf "%.3f", t * s}')"
+  fi
+}
+
+# Random integer in [min, max].
+rnd() {
+  echo $(( $1 + RANDOM % ($2 - $1 + 1) ))
+}
+
+# Fisher-Yates over 0..n-1; echoes the shuffled indices space-separated.
+# Callers index into their own arrays, which sidesteps passing strings
+# with spaces through a shuffle.
+shuffled_indices() {
+  local n=$1 i j t
+  local idx=()
+  i=0; while [ "$i" -lt "$n" ]; do idx[$i]=$i; i=$((i + 1)); done
+  i=$((n - 1))
+  while [ "$i" -gt 0 ]; do
+    j=$(rnd 0 "$i")
+    t=${idx[$i]}; idx[$i]=${idx[$j]}; idx[$j]=$t
+    i=$((i - 1))
+  done
+  echo "${idx[@]}"
+}
+
+# run_some <min> <max> <phase-fn>... — runs a random-sized subset of the
+# given phase functions in shuffled order. Function names are single
+# words, so positional handling is safe.
+run_some() {
+  local min=$1 max=$2; shift 2
+  local k i picked=0 fn
+  k=$(rnd "$min" "$max")
+  for i in $(shuffled_indices $#); do
+    [ "$picked" -ge "$k" ] && break
+    eval "fn=\${$((i + 1))}"
+    "$fn"
+    picked=$((picked + 1))
+  done
+}
+
+# ---------- fake package vocabulary ----------
+
+PREFIXES=(lib core bew py gnu net io fs sec ux)
+STEMS=(crypt socket thermal quantum vector daemon cache mesh signal token \
+       kernel buffer entropy lattice parser sync flux audit shim runtime)
+SUFFIXES=("" "-dev" "-utils" "-common" "2" "3" "-bin" "-headers")
+
+pkg_name() {
+  echo "${PREFIXES[$(rnd 0 9)]}${STEMS[$(rnd 0 19)]}${SUFFIXES[$(rnd 0 7)]}"
+}
+
+pkg_version() {
+  echo "$(rnd 0 9).$(rnd 0 24).$(rnd 0 99)"
+}
+
+fake_hash() {
+  printf '%04x%04x%04x' "$RANDOM" "$RANDOM" "$RANDOM"
+}
+
+# roll_size — rolls one download size and sets both faces of it: G_TOTMB
+# for the bar renderers that count megabytes, G_SIZE for the announce
+# line. One roll, two displays, so they can never disagree.
+roll_size() {
+  G_TOTMB=$(rnd 2 90)
+  G_SIZE="${G_TOTMB}.$(rnd 0 9) MB"
+  # Themes whose bars count megabytes never roll kB sizes, so the bar's
+  # count and the announce line can't diverge in units.
+  case "$THEME" in docker|pip|apt) return 0 ;; esac
+  if [ "$G_TOTMB" -le 4 ] && [ "$(rnd 0 1)" -eq 0 ]; then
+    G_TOTMB=1
+    G_SIZE="$(rnd 40 980) kB"
+  fi
+}
+
+MIRRORS=(pkg.bew.io pkg2.bew.io mirror.bew.io eu-cache.bew.io)
+
+MACOS_ITEMS=("BewOS Security Response" "Safari" \
+             "Command Line Tools for Xcode" "BewOS Firmware Update" \
+             "XProtect Plist Config Data" "Rosetta Runtime")
+
+random_mirror() {
+  echo "${MIRRORS[$(rnd 0 3)]}"
+}
+
+# ---------- rendering primitives ----------
+
+# make_bar <width> <pct> <fill> <empty> [head] — bar string, optionally
+# with a moving head character (docker's '>').
+make_bar() {
+  local width=$1 pct=$2 fc=$3 ec=$4 head=$5 filled bar="" i=0
+  filled=$(( pct * width / 100 ))
+  while [ "$i" -lt "$width" ]; do
+    if [ "$i" -lt "$filled" ]; then
+      bar="$bar$fc"
+    elif [ "$i" -eq "$filled" ] && [ -n "$head" ] && [ "$pct" -lt 100 ]; then
+      bar="$bar$head"
+    else
+      bar="$bar$ec"
+    fi
+    i=$((i + 1))
+  done
+  printf '%s' "$bar"
+}
+
+# draw_bar <percent> <label> <speed-text> — one animation frame, redrawn
+# in place, in the active theme's native progress dialect. This is where
+# the themes stop being a vocabulary swap: brew draws curl's bare hash
+# row, docker counts megabytes per layer, pacman lays out its columns,
+# pip does the heavy-line bar with an ETA, macOS just states a percent.
+# G_TOTMB carries the download's total size; G_TICK drives npm's spinner.
+G_TOTMB=20
+G_TICK=0
+draw_bar() {
+  local pct=$1 label=$2 spd=$3 cur frames='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+  G_TICK=$(( G_TICK + 1 ))
+  cur=$(( G_TOTMB * pct / 100 ))
+  case "$THEME" in
+    brew)
+      printf '\r%s %3d.%d%%%s' \
+        "$(make_bar 58 "$pct" '#' ' ')" "$pct" "$(rnd 0 9)" "$ERASE" ;;
+    docker)
+      printf '\r%.12s: %s [%s]  %dMB/%dMB%s' \
+        "$label" "${G_DVERB:-Downloading}" \
+        "$(make_bar 20 "$pct" '=' ' ' '>')" \
+        "$cur" "$G_TOTMB" "$ERASE" ;;
+    pacman)
+      printf '\r %-20.20s %6d MiB %10s [%s] %3d%%%s' \
+        "$label" "$G_TOTMB" "$spd" \
+        "$(make_bar 22 "$pct" '#' '-')" "$pct" "$ERASE" ;;
+    npm)
+      printf '\r[%s] %s reify:%-20.20s%s' \
+        "$(make_bar 18 "$pct" '#' '.')" \
+        "${frames:$(( G_TICK % 10 )):1}" "$label" "$ERASE" ;;
+    pip)
+      printf '\r     %s %d.%d/%d.0 MB %s eta 0:00:%02d%s' \
+        "$(make_bar 30 "$pct" '━' ' ')" "$cur" "$(rnd 0 9)" "$G_TOTMB" \
+        "$spd" "$(( (100 - pct) / 7 ))" "$ERASE" ;;
+    macos)
+      printf '\rProgress: %d%%%s' "$pct" "$ERASE" ;;
+    *)
+      printf '\r%3d%% [%-20.20s %d MB/%d MB %s]%s' \
+        "$pct" "$label" "$cur" "$G_TOTMB" "$spd" "$ERASE" ;;
+  esac
+}
+
+# draw_done <label> — the finished-download line, themed like draw_bar.
+draw_done() {
+  local label=$1
+  case "$THEME" in
+    brew)
+      printf '\r%s 100.0%%%s\n' "$(make_bar 58 100 '#' ' ')" "$ERASE" ;;
+    docker)
+      # Downloads verify then complete; the Extracting pass earns the
+      # Pull complete. Matches docker's real per-layer state machine.
+      if [ "$G_DVERB" = "Extracting" ]; then
+        printf '\r%.12s: %sPull complete%s%s\n' \
+          "$label" "$GRN" "$RST" "$ERASE"
+      else
+        printf '\r%.12s: Verifying Checksum%s\n' "$label" "$ERASE"
+        printf '%.12s: Download complete\n' "$label"
+      fi ;;
+    pacman)
+      printf '\r %-20.20s %6d MiB %10s [%s] 100%%%s\n' \
+        "$label" "$G_TOTMB" "$(speed_text "$(rnd 2 40)")" \
+        "$(make_bar 22 100 '#' '-')" "$ERASE" ;;
+    npm)
+      printf '\r[%s]   reify:%-20.20s%s\n' \
+        "$(make_bar 18 100 '#' '.')" "$label" "$ERASE" ;;
+    pip)
+      printf '\r     %s %d.0/%d.0 MB %d.%d MB/s eta 0:00:00%s\n' \
+        "$(make_bar 30 100 '━' ' ')" "$G_TOTMB" "$G_TOTMB" \
+        "$(rnd 1 20)" "$(rnd 0 9)" "$ERASE" ;;
+    macos)
+      printf '\rProgress: 100%%%s\n' "$ERASE" ;;
+    *)
+      printf '\r100%% [%-20.20s %s%s%s]%s\n' \
+        "$label" "$GRN" "$DONE_WORD" "$RST" "$ERASE" ;;
+  esac
+}
+
+# pick_class [class] — rolls (or accepts) a download speed personality and
+# sets G_CLS, G_LO, G_HI, G_NAPLO, G_NAPHI, G_BASE. Globals because bash
+# 3.2 has no namerefs and both progress and parallel_fetch need it.
+pick_class() {
+  local cls=$1
+  if [ -z "$cls" ]; then
+    case "$(rnd 0 9)" in
+      0|1) cls=0 ;;
+      2|3|4|5) cls=1 ;;
+      6|7|8) cls=2 ;;
+      *) cls=3 ;;
+    esac
+  fi
+  case "$cls" in
+    0) G_LO=22 G_HI=48; G_NAPLO=3  G_NAPHI=9;  G_BASE=$(rnd 38 96) ;;
+    1) G_LO=6  G_HI=16; G_NAPLO=10 G_NAPHI=25; G_BASE=$(rnd 8 28) ;;
+    2) G_LO=2  G_HI=7;  G_NAPLO=25 G_NAPHI=55; G_BASE=$(rnd 1 6) ;;
+    3) G_LO=1  G_HI=4;  G_NAPLO=45 G_NAPHI=95; G_BASE=0 ;;
+  esac
+  G_CLS=$cls
+}
+
+# speed_text <base> — the fluctuating rate readout for a personality.
+speed_text() {
+  local base=$1 fluct
+  if [ "$base" -eq 0 ]; then
+    echo "$(rnd 80 900) kB/s"
+  else
+    fluct=$(( base * $(rnd 70 130) / 100 ))
+    echo "$fluct.$(rnd 0 9) MB/s"
+  fi
+}
+
+# progress <label> [class] — animated download with a per-package speed
+# personality. Class 0 saturates the pipe, class 3 is a 200 kB tarball
+# from a server in a basement. Distribution favors the middle; the
+# optional class override exists for retries, which use a fast lane.
+# One bar in ~12 slips backward once, because some do.
+progress() {
+  local label=$1
+  local pct=0 lo hi naplo naphi base cls spd
+  local stall_at stall_len slip_at slipped=1
+  pick_class "$2"
+  cls=$G_CLS lo=$G_LO hi=$G_HI naplo=$G_NAPLO naphi=$G_NAPHI base=$G_BASE
+  stall_at=$(rnd 55 93); stall_len=0
+  [ "$(rnd 0 2)" -eq 0 ] && stall_len=$(rnd 2 4)
+  [ "$cls" -eq 3 ] && stall_len=$(rnd 2 6)   # the slow ones also hang
+  [ "$(rnd 0 11)" -eq 0 ] && { slipped=0; slip_at=$(rnd 40 96); }
+  while [ "$pct" -lt 100 ]; do
+    pct=$(( pct + $(rnd "$lo" "$hi") ))
+    [ "$pct" -gt 100 ] && pct=100
+    if [ "$slipped" -eq 0 ] && [ "$pct" -ge "$slip_at" ]; then
+      pct=$(( pct - $(rnd 8 18) ))
+      slipped=1
+    fi
+    spd=$(speed_text "$base")
+    draw_bar "$pct" "$label" "$spd"
+    if [ "$stall_len" -gt 0 ] && [ "$pct" -ge "$stall_at" ]; then
+      draw_bar "$pct" "$label" "stalled"
+      nap "$stall_len"
+      stall_len=0
+    fi
+    nap "$(printf '0.%02d' "$(rnd "$naplo" "$naphi")")"
+  done
+  draw_done "$label"
+}
+
+# parallel_fetch <count> — 2-3 downloads interleaved on adjacent lines,
+# redrawn with cursor-up escapes. Only called when stdout is a tty: the
+# escapes would litter a pipe, and phase_fetch falls back to sequential
+# bars there. Each frame prints exactly <count> fixed-width lines, which
+# is the invariant that keeps the redraw from corrupting scrollback.
+parallel_fetch() {
+  local n=$1 k pct active
+  local labs=() pcts=() los=() his=() bases=() tots=()
+  k=0
+  while [ "$k" -lt "$n" ]; do
+    if [ "$THEME" = "docker" ]; then
+      labs[$k]=$(fake_hash)
+    else
+      labs[$k]=$(pkg_name)
+    fi
+    pick_class ""
+    los[$k]=$G_LO; his[$k]=$G_HI; bases[$k]=$G_BASE
+    roll_size
+    tots[$k]=$G_TOTMB
+    pcts[$k]=0
+    fetch_line "$((k + 1))" "${labs[$k]}" "$(pkg_version)" "$G_SIZE"
+    k=$((k + 1))
+  done
+  active=1
+  while [ "$active" -gt 0 ]; do
+    active=0
+    k=0
+    while [ "$k" -lt "$n" ]; do
+      pct=${pcts[$k]}
+      if [ "$pct" -lt 100 ]; then
+        pct=$(( pct + $(rnd "${los[$k]}" "${his[$k]}") ))
+        [ "$pct" -gt 100 ] && pct=100
+        pcts[$k]=$pct
+        [ "$pct" -lt 100 ] && active=1
+      fi
+      G_TOTMB=${tots[$k]}
+      draw_bar "$pct" "${labs[$k]}" "$(speed_text "${bases[$k]}")"
+      printf '\n'
+      k=$((k + 1))
+    done
+    if [ "$active" -gt 0 ]; then
+      printf '\033[%dA' "$n"
+      nap "0.$(rnd 15 30)"
+    fi
+  done
+  printf '\033[%dA' "$n"
+  k=0
+  while [ "$k" -lt "$n" ]; do
+    G_TOTMB=${tots[$k]}
+    draw_done "${labs[$k]}"
+    k=$((k + 1))
+  done
+  REFRESHED=$((REFRESHED + n))
+}
+
+# cargo_building <count> — cargo's real progress is a compile waterfall
+# with a Building gauge trailing it, not per-download bars.
+cargo_building() {
+  local total=$1 j=1
+  while [ "$j" -le "$total" ]; do
+    printf '\r%s%s   Compiling%s %s v%s\n' \
+      "$ERASE" "$GRN" "$RST" "$(pkg_name)" "$(pkg_version)"
+    printf '\r%s    Building%s [%s] %d/%d: %s, %s%s' \
+      "$CYN" "$RST" \
+      "$(make_bar 24 $(( j * 100 / total )) '=' ' ' '>')" \
+      "$j" "$total" "$(pkg_name)" "$(pkg_name)" "$ERASE"
+    nap "0.$(rnd 20 60)"
+    j=$((j + 1))
+  done
+  printf '\r%s' "$ERASE"
+}
+
+# spin <seconds> <label> — braille spinner for maintenance tasks.
+spin() {
+  local dur=$1 label=$2 frames='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏' i=0 steps
+  steps=$(( dur * 10 ))
+  [ -n "$BEWUPDATE_FAST" ] && steps=2
+  while [ "$i" -lt "$steps" ]; do
+    printf '\r%s %s' "${frames:$(( i % 10 )):1}" "$label"
+    nap 0.1
+    i=$((i + 1))
+  done
+  printf '\r%s✓%s %s\n' "$GRN" "$RST" "$label"
+}
+
+# dots <label> — "Fetching manifest ....... done" style trailer.
+dots() {
+  local label=$1 n i=0
+  n=$(rnd 4 9)
+  printf '%s ' "$label"
+  while [ "$i" -lt "$n" ]; do
+    printf '.'
+    nap "0.$(rnd 15 45)"
+    i=$((i + 1))
+  done
+  printf ' %sdone%s\n' "$GRN" "$RST"
+}
+
+# counter <total> <label> — "Migrating records: 4821/12841" ticking up.
+counter() {
+  local total=$1 label=$2 cur=0 step
+  while [ "$cur" -lt "$total" ]; do
+    step=$(rnd $(( total / 30 + 1 )) $(( total / 12 + 1 )))
+    cur=$(( cur + step ))
+    [ "$cur" -gt "$total" ] && cur=$total
+    printf '\r  %s: %d/%d' "$label" "$cur" "$total"
+    nap "0.$(rnd 8 20)"
+  done
+  printf ' %sdone%s\n' "$GRN" "$RST"
+}
+
+# okline <label> [seconds] — "label ... ok" with a working pause.
+okline() {
+  local label=$1 dur=${2:-"0.$(rnd 20 80)"}
+  printf '%s' "$label"
+  nap "$dur"
+  printf ' ... %sok%s\n' "$GRN" "$RST"
+}
+
+# ---------- the y/n moment ----------
+
+# ask_update <component> — y buys an install burst, n defers. Either way
+# the show continues; the answer only decides which theater plays next.
+# One in three prompts arrives as a security update, one in six critical.
+# In auto mode (--yes, --forever) the machine deliberates briefly and
+# answers itself, leaning yes two times in three.
+ask_update() {
+  local comp=$1 old new ans kind tint prompt
+  old="$(rnd 2 9).$(rnd 0 9)"
+  new="$(rnd 2 9).$(rnd 0 9)"
+  kind="Update"; tint=$YLW
+  case "$(rnd 0 5)" in
+    0) kind="Critical update"; tint=$RED ;;
+    1|2) kind="Security update" ;;
+  esac
+  case "$THEME" in
+    pacman) prompt=":: Proceed with installation? [Y/n] " ;;
+    npm) prompt="   Ok to proceed? (y) " ;;
+    dnf) prompt="Is this ok [y/N]: " ;;
+    *) prompt="   Install now? [y/n]: " ;;
+  esac
+  echo ""
+  printf '%s::%s %s available: %s%s%s %s -> %s\n' \
+    "$tint" "$RST" "$kind" "$BOLD" "$comp" "$RST" "$old" "$new"
+  printf '%s' "$prompt"
+  if [ -n "$AUTO" ]; then
+    nap "$(rnd 1 2)"
+    if [ "$(rnd 0 2)" -le 1 ]; then ans=y; else ans=n; fi
+    printf '%s\n' "$ans"
+  else
+    show_cursor   # the one moment the user types: give the cursor back
+    read -r ans
+    hide_cursor
+  fi
+  case "$ans" in
+    y|Y|yes|YES|Yes)
+      case "$THEME" in
+        brew) fetch_one_brew "$comp" "$new"
+          printf '%s Pouring %s--%s.arm64_bew.bottle.tar.gz\n' \
+            "$ARROW" "$comp" "$new" ;;
+        dnf)
+          # A standalone transaction: (1/1), not the wave counter.
+          roll_size
+          nap "0.$(rnd 30 90)"
+          printf '(1/1): %-44.44s %9s | %8s  00:0%d\n' \
+            "$comp-$new.aarch64.rpm" "$(speed_text "$(rnd 1 40)")" \
+            "$G_SIZE" "$(rnd 0 9)"
+          printf '  Upgrading        : %-40.40s 1/1\n' \
+            "$comp-$new.aarch64" ;;
+        macos) fetch_one_macos "$comp" ;;
+        *)
+          roll_size
+          fetch_line 1 "$comp" "$new" "$G_SIZE"
+          progress "$comp"
+          printf 'Setting up %s (%s) ... %sdone%s\n' \
+            "$comp" "$new" "$GRN" "$RST" ;;
+      esac
+      INSTALLED=$((INSTALLED + 1))
+      ;;
+    *)
+      printf 'Deferred %s %s %s(will retry next cycle)%s\n' \
+        "$comp" "$new" "$DIM" "$RST"
+      DEFERRED=$((DEFERRED + 1))
+      ;;
+  esac
+  echo ""
+}
+
+# ---------- theme dialects ----------
+
+# fetch_line <i> <name> <ver> <size> — the download announcement line,
+# in the active theme's dialect.
+fetch_line() {
+  local i=$1 name=$2 ver=$3 size=$4
+  case "$THEME" in
+    brew)
+      printf '%s Fetching %s\n' "$ARROW" "$name"
+      printf '%s Downloading https://ghcr.bew.io/v2/bew/core/%s/blobs/'\
+'sha256:%s [%s]\n' "$ARROW" "$name" "$(fake_hash)" "$size" ;;
+    pacman)
+      : ;;   # pacman's column bar line is its own announcement
+    macos)
+      printf '* Downloading %s %s (%s)\n' "$name" "$ver" "$size" ;;
+    npm)
+      # One package in three arrives scoped, as is the fashion.
+      [ "$(rnd 0 2)" -eq 0 ] && name="@bew/$name"
+      printf 'npm http fetch GET 200 https://registry.bew.io/%s %dms\n' \
+        "$name" "$(rnd 40 900)" ;;
+    docker)
+      printf '%s: Pulling fs layer\n' "$name" ;;
+    cargo)
+      printf '%s  Downloaded%s %s v%s\n' "$GRN" "$RST" "$name" "$ver" ;;
+    pip)
+      printf 'Collecting %s==%s\n' "$name" "$ver"
+      printf '  Downloading %s-%s-py3-none-any.whl (%s)\n' \
+        "$name" "$ver" "$size" ;;
+    dnf)
+      printf '(%d/%d): %s-%s.aarch64.rpm [%s]\n' \
+        "$i" "$WAVE1" "$name" "$ver" "$size" ;;
+    *)
+      printf 'Get:%d https://%s/bew stable/main arm64 %s arm64 %s [%s]\n' \
+        "$i" "$(random_mirror)" "$name" "$ver" "$size" ;;
+  esac
+}
+
+theme_manifest() {
+  local i=0 eq
+  eq="============================================================================"
+  case "$THEME" in
+    brew)
+      printf '%s Updating Homebew...\n' "$ARROW"
+      dots "Fetching bew/core tap"
+      printf 'Updated 2 taps (bew/core and bew/cask).\n'
+      printf '%s Upgrading %d outdated packages:\n' "$ARROW" "$WAVE1"
+      printf '%s %s -> %s, %s %s -> %s, %s %s -> %s\n' \
+        "$(pkg_name)" "$(pkg_version)" "$(pkg_version)" \
+        "$(pkg_name)" "$(pkg_version)" "$(pkg_version)" \
+        "$(pkg_name)" "$(pkg_version)" "$(pkg_version)"
+      ;;
+    pacman)
+      printf '%s::%s Synchronizing package databases...\n' "$CYN" "$RST"
+      roll_size; progress " core" 0
+      roll_size; progress " extra" 0
+      roll_size; progress " community" 0
+      printf '%s::%s Starting full system upgrade...\n' "$CYN" "$RST"
+      echo "resolving dependencies..."
+      nap "0.$(rnd 40 90)"
+      echo "looking for conflicting packages..."
+      nap "0.$(rnd 30 70)"
+      echo ""
+      printf '%sPackages (%d)%s %s-%s  %s-%s  %s-%s  %s-%s  ...\n\n' \
+        "$BOLD" "$WAVE1" "$RST" \
+        "$(pkg_name)" "$(pkg_version)" "$(pkg_name)" "$(pkg_version)" \
+        "$(pkg_name)" "$(pkg_version)" "$(pkg_name)" "$(pkg_version)"
+      printf 'Total Download Size:   %3d.%02d MiB\n' \
+        "$(rnd 20 400)" "$(rnd 0 99)"
+      printf 'Total Installed Size:  %3d.%02d MiB\n' \
+        "$(rnd 400 900)" "$(rnd 0 99)"
+      printf 'Net Upgrade Size:        %d.%02d MiB\n' \
+        "$(rnd 0 9)" "$(rnd 0 99)"
+      ;;
+    macos)
+      echo "Software Update Tool"
+      echo ""
+      dots "Finding available software"
+      echo "Software Update found the following new or updated software:"
+      while [ "$i" -lt "$WAVE1" ]; do
+        printf '* Label: %s-%d.%d\n' \
+          "${MACOS_ITEMS[$(( i % 6 ))]}" "$(rnd 1 16)" "$(rnd 0 9)"
+        printf '\tTitle: %s, Version: %d.%d, Size: %dKiB, Recommended: YES\n' \
+          "${MACOS_ITEMS[$(( i % 6 ))]}" "$(rnd 1 16)" "$(rnd 0 9)" \
+          "$(rnd 2000 900000)"
+        i=$((i + 1))
+      done
+      ;;
+    npm)
+      printf 'npm http fetch GET 200 https://registry.bew.io/-/all %dms\n' \
+        "$(rnd 100 900)"
+      dots "Resolving dependency tree"
+      dots "Idealizing tree (this is a real npm phase name)"
+      ;;
+    docker)
+      echo "Using default tag: latest"
+      nap "0.$(rnd 30 80)"
+      echo "latest: Pulling from bew/core-system"
+      ;;
+    cargo)
+      printf '%s    Updating%s bew.io index\n' "$GRN" "$RST"
+      nap "$(rnd 1 2)"
+      printf '%s     Locking%s %d packages to latest compatible versions\n' \
+        "$GRN" "$RST" "$WAVE1"
+      ;;
+    pip)
+      dots "Checking PyPI for updates"
+      printf '%sDefaulting to user installation because normal '\
+'site-packages is not writeable%s\n' "$DIM" "$RST"
+      ;;
+    dnf)
+      printf 'Last metadata expiration check: 0:%02d:%02d ago.\n' \
+        "$(rnd 0 59)" "$(rnd 0 59)"
+      echo "Dependencies resolved."
+      echo "$eq"
+      printf ' %-24s %-9s %-15s %-15s %6s\n' \
+        "Package" "Arch" "Version" "Repository" "Size"
+      echo "$eq"
+      echo "Upgrading:"
+      while [ "$i" -lt 5 ]; do
+        printf ' %-24.24s %-9s %-15.15s %-15s %4d k\n' \
+          "$(pkg_name)" "aarch64" "$(pkg_version)-$(rnd 1 9).bew" \
+          "bew-updates" "$(rnd 40 980)"
+        i=$((i + 1))
+      done
+      echo "$eq"
+      echo ""
+      echo "Transaction Summary"
+      echo "$eq"
+      printf 'Upgrade  %d Packages\n\n' "$WAVE1"
+      printf 'Total download size: %d M\n' "$(rnd 20 600)"
+      ;;
+    *)
+      dots "Reading package lists"
+      dots "Building dependency tree"
+      dots "Reading state information"
+      printf 'Calculating upgrade... %sDone%s\n' "$GRN" "$RST"
+      echo "The following packages will be upgraded:"
+      printf '  %s %s %s %s %s %s\n' \
+        "$(pkg_name)" "$(pkg_name)" "$(pkg_name)" \
+        "$(pkg_name)" "$(pkg_name)" "$(pkg_name)"
+      if [ "$(rnd 0 2)" -eq 0 ]; then
+        echo "The following packages have been kept back:"
+        printf '  %s %s\n' "$(pkg_name)" "$(pkg_name)"
+      fi
+      printf '%d upgraded, 0 newly installed, 0 to remove and %d not upgraded.\n' \
+        "$WAVE1" "$(rnd 0 4)"
+      printf 'Need to get %d.%d MB of archives.\n' \
+        "$(rnd 20 300)" "$(rnd 0 9)"
+      printf 'After this operation, %d.%d MB of additional disk space '\
+'will be used.\n' "$(rnd 1 40)" "$(rnd 0 9)"
+      ;;
+  esac
+}
+
+theme_finale_lines() {
+  case "$THEME" in
+    brew)
+      printf '%s Running `brew cleanup`...\n' "$ARROW"
+      printf 'Removing: /opt/homebrew/Cellar/%s/%s... (%d files, %d.%dMB)\n' \
+        "$(pkg_name)" "$(pkg_version)" "$(rnd 40 4000)" \
+        "$(rnd 1 60)" "$(rnd 0 9)"
+      nap "0.$(rnd 30 80)"
+      printf 'Pruned %d symbolic links from /opt/homebrew\n' "$(rnd 2 40)"
+      ;;
+    pacman)
+      printf '%s::%s Running post-transaction hooks...\n' "$CYN" "$RST"
+      okline "(1/3) Arming ConditionNeedsUpdate"
+      okline "(2/3) Updating icon theme caches"
+      okline "(3/3) Rebuilding certificate stores"
+      ;;
+    macos)
+      echo "Done."
+      ;;
+    npm)
+      local vl vm vh vt
+      printf 'added %d packages, and audited %d packages in %ds\n' \
+        "$(rnd 400 1600)" "$(rnd 500 1800)" "$(rnd 8 90)"
+      printf '%d packages are looking for funding\n' "$(rnd 90 400)"
+      printf '  run `npm fund` for details\n'
+      vl=$(rnd 0 4); vm=$(rnd 0 4); vh=$(rnd 0 3)
+      vt=$(( vl + vm + vh ))
+      if [ "$vt" -eq 0 ]; then
+        printf '%sfound 0 vulnerabilities%s (today)\n' "$GRN" "$RST"
+      else
+        printf '%s%d vulnerabilities%s (%d low, %d moderate, %d high)\n' \
+          "$YLW" "$vt" "$RST" "$vl" "$vm" "$vh"
+        printf '  run `npm audit fix` %s(it will not help)%s\n' "$DIM" "$RST"
+      fi
+      ;;
+    docker)
+      printf 'Digest: sha256:%s%s%s%s%s\n' \
+        "$(fake_hash)" "$(fake_hash)" "$(fake_hash)" "$(fake_hash)" \
+        "$(fake_hash)"
+      echo "Status: Downloaded newer image for bew/core:latest"
+      ;;
+    cargo)
+      printf '%s    Finished%s `release` profile [optimized] target(s) '\
+'in %dm %02ds\n' "$GRN" "$RST" "$(rnd 1 8)" "$(rnd 0 59)"
+      ;;
+    pip)
+      printf 'Successfully installed %s-%s %s-%s %s-%s\n' \
+        "$(pkg_name)" "$(pkg_version)" "$(pkg_name)" "$(pkg_version)" \
+        "$(pkg_name)" "$(pkg_version)"
+      ;;
+    dnf)
+      printf '%sComplete!%s\n' "$GRN" "$RST"
+      ;;
+    *)
+      dots "Processing triggers for man-db"
+      dots "Updating package index"
+      ;;
+  esac
+}
+
+# ---------- core phases ----------
+
+phase_manifest() {
+  printf '%sbewupdate %s%s\n' "$BOLD" "$VERSION" "$RST"
+  echo ""
+  # macOS updates arrive as a few huge items, not a swarm of small ones.
+  # WAVE1 is set before theme_manifest so the counts it prints (package
+  # lists, transaction summaries) agree with what actually downloads.
+  if [ "$THEME" = "macos" ]; then WAVE1=$(rnd 3 6); else WAVE1=$(rnd 14 23); fi
+  theme_manifest
+  echo ""
+}
+
+# One in two runs pauses to confirm the disk can take it. It always
+# barely can: available is derived as required plus 0.1-0.8 GB.
+maybe_disk_check() {
+  [ "$(rnd 0 1)" -eq 0 ] || return 0
+  local r a
+  r=$(rnd 12 45)           # required, in tenths of GB
+  a=$(( r + $(rnd 1 8) ))  # available: always just enough
+  printf 'Checking available disk space ... %d.%d GB required, '\
+'%d.%d GB available. Proceeding.\n\n' \
+    "$(( r / 10 ))" "$(( r % 10 ))" "$(( a / 10 ))" "$(( a % 10 ))"
+  nap "$(rnd 1 2)"
+}
+
+# One wait-for-lock per run at most, before the first fetch wave.
+maybe_lock_wait() {
+  [ "$(rnd 0 2)" -eq 0 ] || return 0
+  local i=0 n
+  n=$(rnd 3 6)
+  printf 'Waiting for lock on /var/lib/bew/lock '
+  while [ "$i" -lt "$n" ]; do
+    printf '.'
+    nap "0.$(rnd 60 99)"
+    i=$((i + 1))
+  done
+  printf ' %sacquired%s\n\n' "$GRN" "$RST"
+}
+
+npm_warn() {
+  case "$(rnd 0 2)" in
+    0) printf '%snpm WARN%s deprecated %s@%s: no longer maintained\n' \
+         "$YLW" "$RST" "$(pkg_name)" "$(pkg_version)" ;;
+    1) printf '%snpm WARN%s deprecated %s@%s: use @bew/%s instead\n' \
+         "$YLW" "$RST" "$(pkg_name)" "$(pkg_version)" "$(pkg_name)" ;;
+    *) printf '%snpm WARN%s deprecated %s@%s: this was a mistake\n' \
+         "$YLW" "$RST" "$(pkg_name)" "$(pkg_version)" ;;
+  esac
+}
+
+# npm_reify <count> — npm's real install show is a single continuously
+# mutating gauge line: stages and package names churn through it while
+# deprecation WARNs break through above. No per-package bars, no
+# completion lines; the gauge simply vanishes when the tree is reified.
+npm_reify() {
+  local total=$1 steps j=0 pct stage name
+  local stages=(idealTree fetchMetadata loadDep reify finalize)
+  local frames='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+  steps=$(( total * 3 ))
+  while [ "$j" -lt "$steps" ]; do
+    pct=$(( j * 100 / steps ))
+    stage=${stages[$(( pct * 5 / 100 ))]}
+    name=$(pkg_name)
+    printf '\r[%s] %s %s:%-22.22s%s' \
+      "$(make_bar 18 "$pct" '#' '.')" \
+      "${frames:$(( j % 10 )):1}" "$stage" "$name" "$ERASE"
+    if [ "$(rnd 0 9)" -eq 0 ]; then
+      printf '\r%s' "$ERASE"
+      npm_warn
+    fi
+    nap "0.$(rnd 10 25)"
+    j=$((j + 1))
+  done
+  printf '\r%s' "$ERASE"
+}
+
+# Unsolicited commentary between downloads, in the dialects that do that.
+maybe_interstitial() {
+  local i=$1
+  [ "$(rnd 0 3)" -eq 0 ] || return 0
+  case "$THEME" in
+    brew)
+      case "$(rnd 0 2)" in
+        0) printf '%sWarning:%s %s %s is already installed and up-to-date.\n' \
+             "$YLW" "$RST" "$(pkg_name)" "$(pkg_version)" ;;
+        1) printf '%sWarning:%s Treating %s as a formula.\n' \
+             "$YLW" "$RST" "$(pkg_name)" ;;
+        *) printf '%s%s has been deprecated in favour of %s.%s\n' \
+             "$DIM" "$(pkg_name)" "$(pkg_name)" "$RST" ;;
+      esac ;;
+    apt)
+      printf '%sHit:%d https://%s/stable %s (cached)%s\n' \
+        "$DIM" "$i" "$(random_mirror)" "$(pkg_name)" "$RST" ;;
+    npm) npm_warn ;;
+    cargo)
+      printf '%swarning%s: unused variable `%s`\n' \
+        "$YLW" "$RST" "${STEMS[$(rnd 0 19)]}" ;;
+    pip)
+      printf '%sINFO: pip is looking at multiple versions of %s to '\
+'determine which version is compatible with other requirements. '\
+'This could take a while.%s\n' "$DIM" "$(pkg_name)" "$RST" ;;
+    *) return 0 ;;
+  esac
+  nap "0.$(rnd 10 30)"
+}
+
+# The per-theme download rituals. Each mirrors its real manager's shape:
+# dnf prints completed lines with no bars, docker walks the layer state
+# machine, brew fetches a manifest then a blob, macOS narrates in prose.
+
+fetch_one_dnf() {   # <name> <ver>
+  roll_size
+  nap "0.$(rnd 30 90)"
+  G_FIDX=$(( G_FIDX + 1 ))
+  printf '(%d/%d): %-42.42s %9s | %8s  00:0%d\n' \
+    "$G_FIDX" "$WAVE1" "$1-$2.aarch64.rpm" \
+    "$(speed_text "$(rnd 1 40)")" "$G_SIZE" "$(rnd 0 9)"
+}
+
+fetch_one_docker() {   # <layer-hash>
+  if [ "$(rnd 0 3)" -eq 0 ]; then
+    printf '%.12s: Already exists\n' "$1"
+    nap "0.$(rnd 10 30)"
+    return 0
+  fi
+  printf '%.12s: Pulling fs layer\n' "$1"
+  roll_size
+  G_DVERB="Downloading"
+  progress "$1"
+  G_DVERB="Extracting"
+  progress "$1" 0
+  G_DVERB=""
+}
+
+fetch_one_brew() {   # <name> <ver>
+  printf '%s Downloading https://ghcr.bew.io/v2/bew/core/%s/manifests/%s\n' \
+    "$ARROW" "$1" "$2"
+  nap "0.$(rnd 20 50)"
+  draw_done "$1"   # manifests are tiny: the bar just appears, full
+  roll_size
+  printf '%s Downloading https://ghcr.bew.io/v2/bew/core/%s/blobs/'\
+'sha256:%s\n' "$ARROW" "$1" "$(fake_hash)"
+  progress "$1"
+}
+
+fetch_one_macos() {   # <item-name>
+  printf 'Downloading %s\n' "$1"
+  roll_size
+  progress "$1"
+  printf 'Downloaded %s\n' "$1"
+  nap "0.$(rnd 30 80)"
+  printf 'Installing %s\n' "$1"
+  nap "$(rnd 1 3)"
+  printf 'Done with %s\n' "$1"
+}
+
+phase_fetch() {
+  local count=$1 i=1 name ver pn m1 m2
+  # Section headers the real tools print once, before the first wave.
+  if [ -z "$G_FETCHHDR" ]; then
+    case "$THEME" in
+      dnf) echo "Downloading Packages:"; G_FETCHHDR=1 ;;
+      pacman)
+        printf '%s::%s Retrieving packages...\n' "$CYN" "$RST"
+        G_FETCHHDR=1 ;;
+    esac
+  fi
+  # npm: a couple of verbose http lines for flavor, then the one gauge.
+  if [ "$THEME" = "npm" ]; then
+    fetch_line 1 "$(pkg_name)" "$(pkg_version)" ""
+    fetch_line 2 "$(pkg_name)" "$(pkg_version)" ""
+    npm_reify "$count"
+    REFRESHED=$(( REFRESHED + count ))
+    echo ""
+    return 0
+  fi
+  # A parallel burst when the terminal allows it, only where the real
+  # manager shows parallel bars (pacman's ParallelDownloads, docker
+  # layers). apt and dnf render one transfer at a time.
+  case "$THEME" in docker|pacman)
+    if [ -t 1 ] && [ "$count" -ge 4 ] && [ "$(rnd 0 1)" -eq 0 ]; then
+      pn=$(rnd 2 3)
+      parallel_fetch "$pn"
+      count=$(( count - pn ))
+    fi ;;
+  esac
+  while [ "$i" -le "$count" ]; do
+    maybe_interstitial "$i"
+    if [ "$THEME" = "docker" ]; then
+      name=$(fake_hash)   # docker downloads layers, not names
+    elif [ "$THEME" = "macos" ]; then
+      # Walk the same items the manifest listed, in order.
+      name="${MACOS_ITEMS[$(( (G_FIDX + i - 1) % 6 ))]}"
+    else
+      name=$(pkg_name)
+    fi
+    ver=$(pkg_version)
+    case "$THEME" in
+      cargo)
+        # No download bars: crates arrive as one-liners and the theater
+        # happens in the compile waterfall after.
+        fetch_line "$i" "$name" "$ver" ""
+        nap "0.$(rnd 10 30)" ;;
+      dnf) fetch_one_dnf "$name" "$ver" ;;
+      docker) fetch_one_docker "$name" ;;
+      brew) fetch_one_brew "$name" "$ver" ;;
+      macos) fetch_one_macos "$name" ;;
+      *)
+        # One mirror in six times out before the download starts. The
+        # fallback is picked by offset so it can't be the same mirror.
+        if [ "$(rnd 0 5)" -eq 0 ]; then
+          m1=$(rnd 0 3)
+          m2=$(( (m1 + $(rnd 1 3)) % 4 ))
+          printf '%serror:%s timeout from %s, trying %s ...\n' \
+            "$RED" "$RST" "${MIRRORS[$m1]}" "${MIRRORS[$m2]}"
+          nap "$(rnd 1 2)"
+        fi
+        roll_size
+        fetch_line "$i" "$name" "$ver" "$G_SIZE"
+        progress "$name"
+        # One download in eight fails checksum and retries, fast lane.
+        if [ "$(rnd 0 7)" -eq 0 ]; then
+          printf '%ssha256 mismatch%s for %s, redownloading (attempt 2/3)\n' \
+            "$YLW" "$RST" "$name"
+          progress "$name" 1
+        fi ;;
+    esac
+    REFRESHED=$((REFRESHED + 1))
+    i=$((i + 1))
+  done
+  [ "$THEME" = "macos" ] && G_FIDX=$(( G_FIDX + count ))
+  if [ "$THEME" = "cargo" ]; then
+    printf '%s  Downloaded%s %d crates (%d.%d MB) in %d.%02ds\n' \
+      "$GRN" "$RST" "$count" "$(rnd 1 30)" "$(rnd 0 9)" \
+      "$(rnd 0 3)" "$(rnd 10 99)"
+    cargo_building "$count"
+  fi
+  if [ "$THEME" = "apt" ]; then
+    printf 'Fetched %d.%d MB in %ds (%d kB/s)\n' \
+      "$(rnd 10 200)" "$(rnd 0 9)" "$(rnd 2 30)" "$(rnd 800 9000)"
+  fi
+  echo ""
+}
+
+phase_unpack() {
+  local i=0 n name ver
+  # Only the managers that narrate an unpack step have one. pip gets its
+  # single collected-packages line; the rest of the fiction would ring
+  # false (npm, docker, cargo, and macOS never talk like this).
+  case "$THEME" in
+    npm|docker|cargo|macos) return 0 ;;
+    pip)
+      printf 'Installing collected packages: %s, %s, %s\n' \
+        "$(pkg_name)" "$(pkg_name)" "$(pkg_name)"
+      nap "$(rnd 1 2)"
+      echo ""
+      return 0 ;;
+  esac
+  n=$(rnd 5 8)
+  case "$THEME" in
+    apt)
+      printf '(Reading database ... %d files and directories currently '\
+'installed.)\n' "$(rnd 150000 260000)"
+      while [ "$i" -lt "$n" ]; do
+        name=$(pkg_name); ver=$(pkg_version)
+        printf 'Preparing to unpack .../%s_%s_arm64.deb ...\n' "$name" "$ver"
+        nap "0.$(rnd 15 40)"
+        printf 'Unpacking %s (%s) over (%s) ...\n' \
+          "$name" "$ver" "$(pkg_version)"
+        nap "0.$(rnd 20 60)"
+        printf 'Setting up %s (%s) ...\n' "$name" "$ver"
+        nap "0.$(rnd 10 40)"
+        i=$((i + 1))
+      done ;;
+    pacman)
+      local checks=("checking keys in keyring" "checking package integrity" \
+        "loading package files" "checking for file conflicts" \
+        "checking available disk space") c=1
+      while [ "$c" -le 5 ]; do
+        printf '(%d/%d) %-33s [%s] 100%%\n' "$c" 5 "${checks[$((c - 1))]}" \
+          "$(make_bar 20 100 '#' '-')"
+        nap "0.$(rnd 30 80)"
+        c=$((c + 1))
+      done
+      printf '%s::%s Processing package changes...\n' "$CYN" "$RST"
+      while [ "$i" -lt "$n" ]; do
+        printf '(%d/%d) upgrading %-22s [%s] 100%%\n' "$((i + 1))" "$n" \
+          "$(pkg_name)" "$(make_bar 20 100 '#' '-')"
+        nap "0.$(rnd 20 70)"
+        i=$((i + 1))
+      done ;;
+    dnf)
+      echo "Running transaction check"
+      nap "0.$(rnd 40 90)"
+      echo "Transaction check succeeded."
+      echo "Running transaction test"
+      nap "0.$(rnd 40 90)"
+      echo "Transaction test succeeded."
+      echo "Running transaction"
+      printf '  Preparing        :%50s1/1\n' ""
+      nap "0.$(rnd 30 70)"
+      while [ "$i" -lt "$n" ]; do
+        printf '  Upgrading        : %-40.40s %d/%d\n' \
+          "$(pkg_name)-$(pkg_version).aarch64" "$((i + 1))" "$n"
+        nap "0.$(rnd 20 60)"
+        i=$((i + 1))
+      done ;;
+    brew)
+      while [ "$i" -lt "$n" ]; do
+        name=$(pkg_name); ver=$(pkg_version)
+        printf '%s Upgrading %s\n  %s -> %s\n' \
+          "$ARROW" "$name" "$(pkg_version)" "$ver"
+        nap "0.$(rnd 20 60)"
+        printf '%s Pouring %s--%s.arm64_bew.bottle.tar.gz\n' \
+          "$ARROW" "$name" "$ver"
+        nap "0.$(rnd 30 90)"
+        printf '🍺  /opt/homebrew/Cellar/%s/%s: %d files, %d.%dMB\n' \
+          "$name" "$ver" "$(rnd 40 9000)" "$(rnd 1 48)" "$(rnd 0 9)"
+        nap "0.$(rnd 10 40)"
+        i=$((i + 1))
+      done ;;
+  esac
+  echo ""
+}
+
+phase_modules() {
+  local mods="thermal_daemon io_scheduler entropy_pool netfilter_shim \
+power_governor fs_journal" m
+  echo "Rebuilding kernel modules:"
+  for m in $mods; do
+    printf '  CC [M]  %s' "$m"
+    nap "$(rnd 1 2).$(rnd 0 9)"
+    printf ' ... %sok%s\n' "$GRN" "$RST"
+  done
+  echo ""
+}
+
+phase_maintenance() {
+  local tasks=("Rotating entropy pool" "Synchronizing package graph" \
+    "Re-indexing shared object cache" "Recomputing trust anchors" \
+    "Vacuuming journal (this may take a while)" \
+    "Warming dynamic linker cache" "Rebalancing scheduler weights" \
+    "Compacting configuration store" "Pruning orphaned symlinks" \
+    "Refreshing mirror rankings" "Resealing keychain" \
+    "Auditing sandbox profiles")
+  local k i picked=0
+  k=$(rnd 4 7)
+  for i in $(shuffled_indices ${#tasks[@]}); do
+    [ "$picked" -ge "$k" ] && break
+    spin "$(rnd 2 5)" "${tasks[$i]}"
+    picked=$((picked + 1))
+  done
+  echo ""
+}
+
+phase_finale() {
+  theme_finale_lines
+  echo ""
+  printf '%sSummary:%s %d packages refreshed, %d installed, %d deferred.\n' \
+    "$BOLD" "$RST" "$REFRESHED" "$INSTALLED" "$DEFERRED"
+  printf '%sSystem is up to date.%s\n' "$GRN" "$RST"
+  printf '%s(no actual changes were made, as per usual)%s\n' "$DIM" "$RST"
+}
+
+# ---------- extra phases: early stage ----------
+
+phase_snapshot() {
+  spin "$(rnd 2 4)" "Creating system restore point"
+  printf '%sRestore point bew-%d saved.%s\n\n' "$DIM" "$(rnd 100 999)" "$RST"
+}
+
+phase_security() {
+  local i=0 n
+  n=$(rnd 3 6)
+  echo "Applying security patches:"
+  while [ "$i" -lt "$n" ]; do
+    okline "  CVE-$(rnd 2023 2026)-$(rnd 10000 49999)"
+    i=$((i + 1))
+  done
+  echo ""
+}
+
+phase_certs() {
+  local roots="ISRG BewTrust GlobalMesh Sectigo-Q DigiRoot" r
+  echo "Updating CA certificate bundle:"
+  for r in $roots; do
+    [ "$(rnd 0 1)" -eq 0 ] && continue
+    printf '  + %s Root X%d\n' "$r" "$(rnd 1 9)"
+    nap "0.$(rnd 15 40)"
+  done
+  printf '  - 1 expired root removed\n'
+  nap "0.$(rnd 20 50)"
+  okline "Rehashing trust store"
+  echo ""
+}
+
+phase_delta() {
+  spin "$(rnd 2 4)" "Computing binary deltas"
+  printf '%sDelta compression saved %d%% bandwidth.%s\n\n' \
+    "$DIM" "$(rnd 22 68)" "$RST"
+}
+
+phase_resolve() {
+  echo "Resolving dependency conflicts:"
+  printf '  %s %s requires %s < %d.0\n' \
+    "$(pkg_name)" "$(pkg_version)" "$(pkg_name)" "$(rnd 2 9)"
+  spin "$(rnd 2 4)" "Searching resolution space"
+  printf 'Resolution found %s(depth %d)%s\n\n' "$DIM" "$(rnd 3 20)" "$RST"
+}
+
+# ---------- extra phases: mid stage ----------
+
+phase_build() {
+  local i=0 n obj
+  roll_size
+  printf 'Fetching source: bewkernel-%d.%d.tar.xz [%s]\n' \
+    "$(rnd 5 7)" "$(rnd 0 19)" "$G_SIZE"
+  progress "bewkernel source"
+  echo "make -j8:"
+  n=$(rnd 5 9)
+  while [ "$i" -lt "$n" ]; do
+    obj="${STEMS[$(rnd 0 19)]}_${STEMS[$(rnd 0 19)]}.o"
+    printf '  CC      %s\n' "$obj"
+    nap "0.$(rnd 15 50)"
+    i=$((i + 1))
+  done
+  printf '  LD      bewkernel.ko\n'
+  nap "$(rnd 1 2)"
+  printf 'Build complete %s(%d warnings, ignored)%s\n\n' \
+    "$DIM" "$(rnd 3 97)" "$RST"
+}
+
+phase_database() {
+  local from to
+  from=$(rnd 11 18); to=$((from + 1))
+  printf 'Migrating package database schema %d -> %d\n' "$from" "$to"
+  counter "$(rnd 4000 26000)" "Migrating records"
+  echo ""
+}
+
+phase_verify() {
+  local i=0 n
+  n=$(rnd 4 8)
+  echo "Verifying archive integrity:"
+  while [ "$i" -lt "$n" ]; do
+    printf '  sha256 %s… %s %sOK%s\n' \
+      "$(fake_hash)" "$(pkg_name)" "$GRN" "$RST"
+    nap "0.$(rnd 10 35)"
+    i=$((i + 1))
+  done
+  echo ""
+}
+
+phase_locale() {
+  local locs="en_US.UTF-8 en_GB.UTF-8 fr_FR.UTF-8 de_DE.UTF-8 ja_JP.UTF-8 \
+pt_BR.UTF-8" l
+  echo "Regenerating locales:"
+  for l in $locs; do
+    [ "$(rnd 0 1)" -eq 0 ] && continue
+    okline "  $l"
+  done
+  echo ""
+}
+
+phase_fonts() {
+  spin "$(rnd 2 4)" "Rebuilding font cache"
+  printf '%sfc-cache: %d fonts indexed, %d substitutions updated.%s\n\n' \
+    "$DIM" "$(rnd 180 640)" "$(rnd 4 40)" "$RST"
+}
+
+phase_firmware() {
+  printf '%sWARNING:%s staging firmware update. %sDo not power off.%s\n' \
+    "$YLW" "$RST" "$BOLD" "$RST"
+  nap 1
+  roll_size
+  progress "efi-capsule $(rnd 2 9).$(rnd 10 99)"
+  printf 'Firmware staged. %sWill apply on next reboot (it will not).%s\n\n' \
+    "$DIM" "$RST"
+}
+
+# ---------- extra phases: late stage ----------
+
+phase_daemons() {
+  local ds="bewd netmeshd cachefsd thermal-agent trustsyncd" d
+  echo "Restarting services:"
+  for d in $ds; do
+    [ "$(rnd 0 3)" -eq 0 ] && continue
+    printf '  %s ' "$d"
+    nap "0.$(rnd 30 90)"
+    printf '[ %sOK%s ]\n' "$GRN" "$RST"
+  done
+  echo ""
+}
+
+phase_cleanup() {
+  local n
+  n=$(rnd 2 6)
+  printf 'The following packages are no longer required:\n  '
+  local i=0
+  while [ "$i" -lt "$n" ]; do
+    printf '%s ' "$(pkg_name)"
+    i=$((i + 1))
+  done
+  echo ""
+  spin "$(rnd 2 4)" "Autoremoving obsolete packages"
+  printf '%sFreed %d MB of disk space.%s\n\n' "$DIM" "$(rnd 12 900)" "$RST"
+}
+
+phase_telemetry() {
+  spin "$(rnd 1 3)" "Syncing usage analytics"
+  printf '%s0 bytes sent.%s\n\n' "$DIM" "$RST"
+}
+
+phase_optimize() {
+  counter "$(rnd 8000 32000)" "Optimizing object store"
+  echo ""
+}
+
+# ---------- the show ----------
+
+COMPONENTS=(core-firmware bew-runtime security-baseline io-scheduler \
+            thermal-daemon trust-anchor-set netmesh-core power-profile \
+            display-stack audio-pipeline)
+
+random_component() {
+  echo "${COMPONENTS[$(rnd 0 $(( ${#COMPONENTS[@]} - 1 )))]}"
+}
+
+run_show() {
+  INSTALLED=0
+  DEFERRED=0
+  REFRESHED=0
+  G_FETCHHDR=""
+  G_FIDX=0
+  G_DVERB=""
+  # Per-theme phase pools: a theme only shows phases its ecosystem could
+  # plausibly have. Kernel modules belong to the distro managers; npm
+  # audits and asks for funding instead; docker barely narrates at all.
+  local early mid late do_modules=0
+  case "$THEME" in
+    apt|dnf)
+      early="phase_snapshot phase_security phase_certs phase_delta \
+phase_resolve"
+      mid="phase_build phase_database phase_verify phase_locale \
+phase_fonts phase_firmware"
+      late="phase_daemons phase_cleanup phase_telemetry phase_optimize"
+      do_modules=1 ;;
+    pacman)
+      early="phase_security phase_certs phase_resolve"
+      mid="phase_build phase_verify phase_fonts phase_firmware"
+      late="phase_daemons phase_cleanup phase_optimize"
+      do_modules=1 ;;
+    brew)
+      early="phase_delta phase_resolve"
+      mid="phase_verify"
+      late="phase_cleanup phase_telemetry" ;;
+    npm)
+      early="phase_resolve"
+      mid="phase_verify"
+      late="phase_telemetry phase_optimize" ;;
+    docker)
+      early=""
+      mid="phase_verify"
+      late="phase_cleanup" ;;
+    cargo)
+      early="phase_resolve"
+      mid="phase_verify"
+      late="phase_cleanup" ;;
+    pip)
+      early="phase_resolve"
+      mid="phase_verify"
+      late="phase_cleanup phase_telemetry" ;;
+    macos)
+      early="phase_snapshot"
+      mid="phase_verify phase_firmware"
+      late="phase_optimize phase_telemetry" ;;
+  esac
+  phase_manifest
+  maybe_disk_check
+  # Pool vars are word lists of function names; splitting is the point.
+  # shellcheck disable=SC2086
+  [ -n "$early" ] && run_some 1 2 $early
+  case "$THEME" in apt|dnf|pacman|brew) maybe_lock_wait ;; esac
+  phase_fetch "$(( WAVE1 / 2 ))"
+  ask_update "$(random_component)"
+  phase_fetch "$(( WAVE1 - WAVE1 / 2 ))"
+  phase_unpack
+  [ -n "$mid" ] && run_some 1 2 $mid
+  [ "$do_modules" -eq 1 ] && phase_modules
+  ask_update "$(random_component)"
+  [ "$(rnd 0 1)" -eq 0 ] && ask_update "$(random_component)"
+  [ -n "$late" ] && run_some 1 2 $late
+  phase_maintenance
+  phase_finale
+}
+
+hide_cursor   # cleaner bar redraws
+
+while :; do
+  run_show
+  [ -z "$FOREVER" ] && break
+  echo ""
+  dots "Scheduling next update check"
+  nap "$(rnd 4 9)"
+  echo ""
+done
+
+show_cursor
